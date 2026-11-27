@@ -183,14 +183,52 @@ def notify_band(band: pd.DataFrame, label: str) -> None:
         print("钉钉推送异常:", e)
 
 
+def _prev_trading_day(today: pd.Timestamp):
+    """上一交易日: 读 trading_day_gate 的年度交易日缓存; 日历不可用返回 None."""
+    import json
+    days: list = []
+    cache = Path.home() / ".tradingagents" / "cache"
+    for y in (today.year, today.year - 1):
+        p = cache / ("trading_days_%d.json" % y)
+        if not p.exists():
+            continue
+        try:
+            days += json.loads(p.read_text(encoding="utf-8")).get("days") or []
+        except Exception:
+            pass
+    key = today.strftime("%Y-%m-%d")
+    days = [x for x in days if x < key]
+    return pd.Timestamp(max(days)) if days else None
+
+
+def _alert_data_gap(text: str) -> None:
+    """数据缺口告警: 每个交易日只推一次（弱金叉/强势两个 cron 共用）."""
+    flag = Path("/tmp/wgc_data_gap_alert_%s.flag" % pd.Timestamp.now().strftime("%Y%m%d"))
+    if flag.exists():
+        return
+    try:
+        from tradingagents.notify.dingtalk import send_markdown
+        if send_markdown("⚠ N12 扫描数据不完整", text):
+            flag.write_text("1")
+    except Exception as e:  # noqa: BLE001
+        print("告警推送异常:", e)
+
+
 def cmd_live(mode: str = "weak", do_notify: bool = False) -> int:
-    """用腾讯快照扫描今日（盘中）候选；上一交易日收盘由今日涨幅反推。"""
+    """用腾讯快照扫描今日（盘中）候选；上一交易日及之前的收盘取自本地日线末根。"""
     from tx_quote import snapshot
 
+    today = pd.Timestamp.now().normalize()
+    prev_td = _prev_trading_day(today)
     d = pd.read_pickle(MB)
     d["date"] = pd.to_datetime(d["date"])
+    d = d[d["date"] < today]  # 盘中: 本地若混入今日未完成 bar 一律丢弃
     d = d.sort_values(["code", "date"])
     codes = sorted(d["code"].astype(str).str.zfill(6).unique())
+    # 数据新鲜度: 本地末根必须正好是上一交易日, 否则该股不评估 ——
+    # 有缺口的序列会把缺口压成一根 K (2026-11-23~26 东财限频, 84% 个股停在 11-18), 簇值全错。
+    last_map = d.groupby(d["code"].astype(str).str.zfill(6))["date"].max()
+    fresh = None if prev_td is None else set(last_map[last_map == prev_td].index)
 
     live = {}
     for i in range(0, len(codes), 100):
@@ -208,19 +246,34 @@ def cmd_live(mode: str = "weak", do_notify: bool = False) -> int:
     print("快照: %d 只" % len(live), flush=True)
 
     rows = []
+    stale = bad_prev = 0
     for code, g in d.groupby("code", sort=False):
+        code = str(code).zfill(6)
+        lp = live.get(code)
+        if not lp:
+            continue
+        # 本地末根不是上一交易日 → 序列有缺口, 压成一根 K 算出来必错 → 不评估
+        if fresh is not None and code not in fresh:
+            stale += 1
+            continue
         g = g[g["date"] >= "2025-06-01"]
         if len(g) < MIN_BARS:
             continue
         close = g["close"].astype(float).to_numpy()
-        lp = live.get(code)
-        if not lp:
-            continue
         px, pct, name = lp
         if pct <= -1:
             continue
         prev = px / (1 + pct)
-        hist = np.append(close, prev)
+        if fresh is not None:
+            # 末根=上一交易日已校验; 再与快照反推昨收核对(偏差>1% = 本地末根不可信或复权口径不一致)
+            if abs(prev / close[-1] - 1.0) > 0.01:
+                bad_prev += 1
+                continue
+            hist = close
+        elif len(close) and abs(prev / close[-1] - 1.0) < 1e-3:
+            hist = close   # 日历不可用时的兜底: 本地已含上一交易日则不重复追加
+        else:
+            hist = np.append(close, prev)
         ph = np.zeros(len(hist))
         ph[1:] = hist[1:] / hist[:-1] - 1
         vol = pd.Series(ph).rolling(120, min_periods=60).std().values[-1] * np.sqrt(252) * 100
@@ -246,6 +299,15 @@ def cmd_live(mode: str = "weak", do_notify: bool = False) -> int:
 
     df = pd.DataFrame(rows)
     print("高波动+排涨停: %d 只" % len(df))
+    if fresh is not None and (stale or bad_prev):
+        msg = ("有行情 %d 只, 其中本地日线未更新到上一交易日(%s)未评估 %d 只, "
+               "昨收核对不一致未评估 %d 只 → 本次扫描不是全市场" % (
+                   len(live), prev_td.strftime("%Y-%m-%d"), stale, bad_prev))
+        print("⚠ 数据体检: " + msg, flush=True)
+        if do_notify and (stale + bad_prev) > 0.05 * max(1, len(live)):
+            _alert_data_gap("### N12 %s扫描数据不完整\n\n%s\n\n落选/入选都可能遗漏, 请先修日线再采信。\n\n时间: %s" % (
+                "强势延续" if mode == "strong" else "弱金叉", msg,
+                pd.Timestamp.now().strftime("%Y-%m-%d %H:%M")))
     if df.empty:
         print("（无）")
         return 0

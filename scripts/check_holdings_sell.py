@@ -35,6 +35,7 @@ import akshare as ak  # noqa: E402
 import backtest_588000_n12 as B  # noqa: E402
 
 CSV_PATH = ROOT / "results" / "holdings_cluster.csv"
+MB_DAILY = Path.home() / ".tradingagents/youzi/mb_daily.pkl"
 FIELDS = ["date", "code", "name", "close", "frac", "long_count",
           "buy_date", "buy_price", "position", "note"]
 EPS = 1e-9
@@ -53,17 +54,22 @@ def load_holdings() -> list[dict]:
 
 
 def fetch_close(code: str) -> tuple[np.ndarray, np.ndarray]:
-    """前复权日K; 若最后一天不是今天, 用腾讯快照补今日盘中价."""
+    """前复权日K; 新浪优先(东财 push2his 常被代理拦截), 失败降级本地 mb_daily.
+    若最后一天不是今天, 用腾讯快照补今日盘中价."""
     today = date.today().isoformat()
-    df = ak.stock_zh_a_hist(
-        symbol=code, period="daily",
-        start_date="20250101", end_date=today.replace("-", ""), adjust="qfq",
-    )
-    df = df.rename(columns={"日期": "date", "收盘": "close"})
-    df["date"] = pd.to_datetime(df["date"])
-    df = df.sort_values("date").drop_duplicates("date").reset_index(drop=True)
-    close = df["close"].astype(float).values
-    dates = df["date"].values
+    try:
+        df = ak.stock_zh_a_daily(
+            symbol=("sh" if code[0] == "6" else "sz") + code, adjust="qfq")
+        df["date"] = pd.to_datetime(df["date"])
+        df = df.sort_values("date").drop_duplicates("date").reset_index(drop=True)
+        close = df["close"].astype(float).values
+        dates = df["date"].values
+    except Exception as exc:  # noqa: BLE001
+        print(f"  [warn] 新浪日线失败({exc}), 改用本地 mb_daily")
+        d = pd.read_pickle(MB_DAILY)
+        d = d[d["code"].astype(str).str.zfill(6) == code].sort_values("date")
+        close = d["close"].astype(float).values
+        dates = pd.to_datetime(d["date"]).values
     if len(close) and str(pd.Timestamp(dates[-1]).date()) < today:
         try:
             from tx_quote import snapshot
@@ -113,6 +119,7 @@ def main() -> int:
         return 0
 
     alerts: list[str] = []
+    failed: list[str] = []
     for h in holds:
         code = h["code"]
         name = h.get("name", "")
@@ -120,6 +127,7 @@ def main() -> int:
             dates, close = fetch_close(code)
             if len(close) < 50:
                 print(f"! {name}({code}) 数据不足")
+                failed.append(f"- **{name}({code})** 日线仅 {len(close)} 根，不足 50")
                 continue
             _pos, frac = B.vote_from(close, B.COMB_N12, 0.5)
             f = float(frac[-1])
@@ -128,8 +136,9 @@ def main() -> int:
             n = int(round(f * 6))
             print(f"[{datetime.now():%H:%M:%S}] {name}({code}) "
                   f"现价 {px:.3f} 簇值 {f:.2f} ({n}/6)")
-            upsert_csv(code, name, d, px, f,
-                       h.get("buy_date", ""), h.get("buy_price", ""), "14:55检查")
+            if not args.dry_run:  # dry-run 只读, 不把盘中试算价写进台账
+                upsert_csv(code, name, d, px, f,
+                           h.get("buy_date", ""), h.get("buy_price", ""), "14:55检查")
 
             if f <= 0.5 + EPS:
                 bp = float(h.get("buy_price") or 0)
@@ -140,9 +149,23 @@ def main() -> int:
                 )
         except Exception as exc:  # noqa: BLE001
             print(f"! {name}({code}) 检查失败: {exc}")
+            failed.append(f"- **{name}({code})** {type(exc).__name__}: {str(exc)[:100]}")
+
+    if failed:
+        warn = ("### 持仓卖出检查失败（信号未生效）\n\n"
+                + "\n".join(failed)
+                + "\n\n以上标的**本日没有检查卖出信号**，请手动确认。"
+                + f"\n\n时间: {datetime.now():%Y-%m-%d %H:%M}")
+        print("\n" + warn)
+        if not args.dry_run:
+            try:
+                from tradingagents.notify.dingtalk import send_markdown
+                send_markdown("⚠ 持仓检查失败", warn)
+            except Exception as exc:  # noqa: BLE001
+                print("失败告警推送异常:", exc)
 
     if not alerts:
-        print("无卖出信号（全部 frac > 0.5）")
+        print("无卖出信号" + ("（注意: 有标的未检查）" if failed else "（全部 frac > 0.5）"))
         return 0
 
     text = ("### 持仓卖出信号（簇值 <= 0.5）\n\n"
@@ -155,7 +178,7 @@ def main() -> int:
 
     try:
         from tradingagents.notify.dingtalk import send_markdown
-        ok = send_markdown("持仓卖点提醒 test", text)
+        ok = send_markdown("持仓卖点提醒", text)
         print("钉钉推送:", "成功" if ok else "失败")
     except Exception as exc:  # noqa: BLE001
         print("钉钉推送异常:", exc)

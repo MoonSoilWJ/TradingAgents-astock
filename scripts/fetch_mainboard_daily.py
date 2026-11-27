@@ -13,6 +13,11 @@
   · 标的清单/流通股本: pytdx(get_security_list / get_finance_info 仍可用);
     流通股本失败时沿用既有 mb_float.json, 不清空。
 
+兜底(2026-11-27):
+  · 东财没拉全(预检中止 / 本轮失败>5% / 落后>5%) → 自动切新浪日K, 补齐落后股和近 15 个
+    交易日的缺口 (mb_daily_tencent_backfill.py --as-of, 0.3s/只); 补完仍落后>5% 才推钉钉。
+    背景: 2026-09-22、2026-11-23~26 两次东财限频, 日线静默停更, 下游簇值全错。
+
 输出:
   ~/.tradingagents/youzi/mb_daily.pkl   长表 DataFrame[code,date,open,high,low,close,amount]
   ~/.tradingagents/youzi/mb_float.json  {code: 流通股本(股)}
@@ -127,6 +132,88 @@ def fetch_one_em(code: str, start: str) -> pd.DataFrame | None:
     return out.reset_index(drop=True)
 
 
+def _trade_days(year: int) -> set:
+    """年度交易日集合('YYYY-MM-DD'): 读 trading_day_gate 的缓存, 缺失在线拉; 拿不到返回空集."""
+    try:
+        import trading_day_gate as G
+        return set(G._load_cache(year) or G._fetch_year(year) or [])
+    except Exception:
+        return set()
+
+
+def _gap_base_day(as_of: pd.Timestamp, now: pd.Timestamp | None = None):
+    """"落后"的判定基准日: 15:05 前运行 → 上一交易日 (当日 K 未定稿); 之后 → 当天.
+    as_of 非交易日 → None (休市日全市场"落后"属正常, 不兜底).
+    交易日历拿不到 → fail-open: 按当天且视为交易日."""
+    days = _trade_days(as_of.year) | _trade_days(as_of.year - 1)
+    key = as_of.strftime("%Y-%m-%d")
+    now = now if now is not None else pd.Timestamp.now()
+    if days:
+        if key not in days:
+            return None
+        if now.normalize() == as_of and now.strftime("%H:%M") < "15:05":
+            prior = [d for d in days if d < key]
+            if prior:
+                return pd.Timestamp(max(prior))
+    return as_of
+
+
+def _notify(title: str, text: str) -> None:
+    try:
+        from tradingagents.notify.dingtalk import send_markdown
+        send_markdown(title, text)
+    except Exception as exc:
+        print(f"[告警推送异常] {exc}")
+
+
+def _sina_fallback(out_pkl: Path, as_of: pd.Timestamp, min_ratio: float = 0.05,
+                   force: bool = False) -> None:
+    """东财没拉全时自动兜底: 相对基准日"落后"的个股超过 min_ratio (或 force) → 切新浪日K补齐.
+
+    背景: 2026-09-22、2026-11-23~26 两次东财限频, 本脚本静默中止 / 只拉到几十只,
+    mb_daily 停在旧日期, 下游 N12 扫描把缺口压成一根 K → 簇值全错。
+    新浪源宽松 (0.3s/只, 3000 只约 15 分钟), 盘中不返回当日未完成 bar, 收盘后是定稿日K。
+    兜底同时补"落后股"和"近 15 个交易日有缺口的股"; 之后仍落后 > min_ratio → 钉钉告警
+    (补齐成功不推送, 只写日志)。
+    """
+    try:
+        if not out_pkl.exists():
+            return
+        base = _gap_base_day(as_of)
+        if base is None:
+            print(f"[兜底] {as_of.date()} 非交易日, 不兜底")
+            return
+        last = pd.read_pickle(out_pkl).groupby("code")["date"].max()
+        behind = int((last < base).sum())
+        if not force and behind <= min_ratio * len(last):
+            print(f"[兜底] 落后 {behind}/{len(last)} 只 (基准日 {base.date()}), 无需兜底")
+            return
+        why = (f"落后 {behind}/{len(last)} 只" if behind > min_ratio * len(last)
+               else f"本轮东财失败偏多, 查落后股与近 15 日缺口 (落后 {behind}/{len(last)} 只)")
+        eta = f" (约 {behind * 0.3 / 60:.0f} 分钟)" if behind > 50 else ""
+        print(f"[兜底] 东财未拉全: {why}, 基准日 {base.date()} → 新浪日K自动补齐{eta}", flush=True)
+        import subprocess
+        r = subprocess.run(
+            [sys.executable, str(_HERE / "mb_daily_tencent_backfill.py"),
+             "--as-of", base.strftime("%Y-%m-%d"), "--source", "sina",
+             "--sleep", "0.3", "--recent", "40", "--out", str(out_pkl)],
+            timeout=3600)
+        still = int((pd.read_pickle(out_pkl).groupby("code")["date"].max() < base).sum())
+        print(f"[兜底] 退出码 {r.returncode} | 复检: 仍落后 {still}/{len(last)} 只")
+        if still > min_ratio * len(last):
+            _notify("⚠ 主板日K未补齐",
+                    "### 主板日K未补齐\n\n"
+                    f"东财 + 新浪兜底后仍有 **{still}/{len(last)}** 只落后于 {base.date()}。\n\n"
+                    "下一个交易日 14:46 的 N12 扫描会跳过这些股票。"
+                    "日志: `/tmp/fetch_mb_cron.log`\n\n"
+                    f"时间: {pd.Timestamp.now():%Y-%m-%d %H:%M}")
+    except Exception as exc:
+        print(f"[兜底] 异常(不影响已写入的东财数据): {exc}", flush=True)
+        _notify("⚠ 主板日K兜底异常",
+                f"### 主板日K兜底异常\n\n`{type(exc).__name__}: {str(exc)[:200]}`\n\n"
+                f"时间: {pd.Timestamp.now():%Y-%m-%d %H:%M}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--start", default="2022-01-01")
@@ -194,7 +281,8 @@ def main() -> int:
             pass
         time.sleep(1.0)
     if probe_ok == 0:
-        print("[abort] 东财限频冷却中(预检 3 只全失败), 稍后再跑", flush=True)
+        print("[abort] 东财限频冷却中(预检 3 只全失败) → 转新浪兜底", flush=True)
+        _sina_fallback(out_pkl, as_of)
         return 1
 
     # 流通股本: 以既有缓存为底, pytdx 能拉到的覆盖更新(拉不到不清空)
@@ -275,6 +363,11 @@ def main() -> int:
     part = out_pkl.with_suffix(".part.pkl")
     if part.exists():
         part.unlink()
+    # 自动兜底: 东财中止在前面已转新浪; 这里处理"跑了但没拉全" —— 落后 >5% 或 本轮失败 >5%。
+    # 失败多时即使最后日期不落后, 也可能缺中间某一天 (2026-11-18 就有 330 只只缺当天一根)。
+    tried = len(uni) - skip
+    n_new = len(frames) - (1 if (frames and existing_df is not None) else 0)
+    _sina_fallback(out_pkl, as_of, force=tried > 0 and (tried - n_new) > 0.05 * tried)
     return 0
 
 

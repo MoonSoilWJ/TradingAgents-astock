@@ -18,6 +18,12 @@ kline API 仍在限频冷却(预检 3 只全失败)。腾讯 fqkline (tx_quote �
   python3 scripts/mb_daily_tencent_backfill.py                 # 补 < 9/21 的
   python3 scripts/mb_daily_tencent_backfill.py --since 2026-09-22
   python3 scripts/mb_daily_tencent_backfill.py --recent 8 --sleep 0.1
+
+  # 推荐 (2026-11-27 新增): 一次补齐"所有落后股 + 有缺口的股"
+  python3 scripts/mb_daily_tencent_backfill.py --as-of 2026-11-27 --source sina --sleep 0.3
+      --as-of: 选 最后日期早于该日 的个股 + 最近 15 个交易日里有缺口的个股, 每股只取它
+      还没有的行。(--since 只选"最后日期 < since"的股: 2026-11-27 踩过 —— 436 只停在
+      11-20, 用 --since 11-19 没补到; 另有 330 只只缺 11-18 一根, --since 也看不到)
 """
 from __future__ import annotations
 
@@ -86,11 +92,29 @@ def fetch_recent(code: str, recent: int, source: str = "tencent"):
         return None
 
 
+def _trade_days() -> list:
+    """交易日历(升序 'YYYY-MM-DD'): 读 trading_day_gate 的年度缓存, 缺失在线拉; 拿不到返回 []."""
+    try:
+        import trading_day_gate as G
+        y = pd.Timestamp.now().year
+        days: set = set()
+        for yy in (y - 1, y, y + 1):
+            days |= set(G._load_cache(yy) or G._fetch_year(yy) or [])
+        return sorted(days)
+    except Exception:
+        return []
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--since", default="2026-09-21",
                     help="补该日期(含)之后缺的日K (默认 2026-09-21)")
-    ap.add_argument("--recent", type=int, default=8, help="每股拉最近 N 根")
+    ap.add_argument("--as-of", default="",
+                    help="补到该日(含): 最后日期早于该日的个股 + 近 --hole-days 个交易日里有缺口的"
+                         "个股, 每股只取它还没有的行 (给了则不看 --since)")
+    ap.add_argument("--hole-days", type=int, default=15,
+                    help="--as-of 模式下检查内部缺口的交易日数 (0=只补落后股)")
+    ap.add_argument("--recent", type=int, default=8, help="每股拉最近 N 根 (--as-of 建议 40)")
     ap.add_argument("--sleep", type=float, default=0.4, help="节流秒/只 (过快触发腾讯WAF 501)")
     ap.add_argument("--cooldown", type=float, default=90.0,
                     help="连续失败熔断后的冷却秒数")
@@ -99,6 +123,7 @@ def main() -> int:
     ap.add_argument("--out", default="", help="输出 pkl 路径 (默认主 pkl, 可指到临时文件避免竞态)")
     args = ap.parse_args()
     since = pd.Timestamp(args.since)
+    as_of = pd.Timestamp(args.as_of) if args.as_of else None
 
     out_pkl = Path(args.out) if args.out else OUT_PKL
     # 基线: 优先用 --out (断点续跑), 否则主 pkl
@@ -107,11 +132,32 @@ def main() -> int:
         print(f"! 找不到 {base_pkl}")
         return 1
     base = pd.read_pickle(base_pkl)
+    if not pd.api.types.is_datetime64_any_dtype(base["date"]):
+        base["date"] = pd.to_datetime(base["date"])
     codes = sorted(base["code"].unique())
     last_map = base.groupby("code")["date"].max().to_dict()
-    todo = [c for c in codes if pd.Timestamp(last_map[c]) < since]
-    print(f"[基线] {len(codes)} 只, pkl 最后日期 {base['date'].max().date()}, "
-          f"落后(< {since.date()}) {len(todo)} 只待补  [{args.source}]", flush=True)
+    have_sets: dict = {}
+    recent_set: set = set()
+    if as_of is not None:
+        key = as_of.strftime("%Y-%m-%d")
+        behind = [c for c in codes if pd.Timestamp(last_map[c]) < as_of]
+        recent = [pd.Timestamp(x) for x in _trade_days() if x <= key][-args.hole_days:] \
+            if args.hole_days > 0 else []
+        recent_set = set(recent)
+        holey = []
+        if len(recent) >= 5:      # 日历可用才查内部缺口 (真停牌的股查了也没有新行, 无害)
+            have_sets = {c: set(g["date"]) for c, g in
+                         base[base["date"] >= recent[0]].groupby("code")}
+            holey = [c for c in codes if c not in behind
+                     and any(d not in have_sets.get(c, set()) for d in recent)]
+        todo = sorted(set(behind) | set(holey))
+        print(f"[基线] {len(codes)} 只, pkl 最后日期 {base['date'].max().date()}, "
+              f"落后(最后日期 < {key}) {len(behind)} 只 + 近 {len(recent)} 个交易日有缺口 "
+              f"{len(holey)} 只 → 待补 {len(todo)} 只  [{args.source}]", flush=True)
+    else:
+        todo = [c for c in codes if pd.Timestamp(last_map[c]) < since]
+        print(f"[基线] {len(codes)} 只, pkl 最后日期 {base['date'].max().date()}, "
+              f"落后(< {since.date()}) {len(todo)} 只待补  [{args.source}]", flush=True)
     if not todo:
         print("无落后标的, 无需补")
         return 0
@@ -131,7 +177,17 @@ def main() -> int:
                 consec_fail = 0
         else:
             consec_fail = 0
-            d = d[d["date"] >= since]
+            if as_of is not None:          # 每股只留: 它还没有 且 不晚于 as-of 的行
+                last_c = pd.Timestamp(last_map[code])
+                hv = have_sets.get(code)
+                if hv:
+                    in_win = d["date"].isin(recent_set)
+                    d = d[(d["date"] <= as_of)
+                          & ((d["date"] > last_c) | (in_win & ~d["date"].isin(hv)))]
+                else:
+                    d = d[(d["date"] <= as_of) & (d["date"] > last_c)]
+            else:
+                d = d[d["date"] >= since]
             if len(d):
                 frames.append(d)
                 ok += 1
@@ -153,6 +209,10 @@ def main() -> int:
           f"{len(df):,} 行 | {df['date'].min().date()}~{df['date'].max().date()} → {out_pkl}")
     print(f"  最新日期({df['date'].max().date()}) 个股数: "
           f"{(df['date'] == df['date'].max()).sum()}")
+    if as_of is not None:
+        lm = df.groupby("code")["date"].max()
+        print(f"  复检: 仍落后(最后日期 < {as_of.date()}) {int((lm < as_of).sum())} 只 | "
+              f"{as_of.date()} 当日有K {int((lm == as_of).sum())} 只")
     return 0
 
 
