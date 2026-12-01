@@ -19,6 +19,7 @@
     python3 scripts/watch_15m_n12.py --test-push
 """
 import argparse
+import csv
 import json
 import os
 import sys
@@ -49,6 +50,7 @@ COST = 0.0005                      # 单边滑点(净值口径, 与回测一致)
 ROT = Path.home() / ".tradingagents" / "rotation"
 STATE = ROT / "n12_15m_589020_state.json"
 JL = ROT / "n12_15m_589020_journal.jsonl"
+DEC_CSV = ROOT / "results" / "n12_15m_589020_决策记录.csv"   # 每个判定时点一行, Numbers/Excel 可直接打开(放项目内)
 
 
 # ── 数据 ──────────────────────────────────────────────────────────
@@ -168,6 +170,20 @@ def notify(title: str, text: str, dry: bool) -> bool:
         return False
 
 
+# ── 判定记录(CSV, 电脑上直接看) ───────────────────────────────────
+def record_decision(st: dict, frac: float, ana: dict, px: float, day_pct: float,
+                    now: datetime, pos_state: int, signal: str) -> None:
+    """每个判定时点追加一行: 时间,簇值,簇分,589020价格,当日涨跌%,持仓,信号,净值。"""
+    new = not DEC_CSV.exists()
+    with DEC_CSV.open("a", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(["时间", "簇值", "簇分", "589020价格", "当日涨跌%", "持仓", "信号", "净值"])
+        w.writerow([now.strftime("%Y-%m-%d %H:%M"), round(frac, 2), ana.get("score"),
+                    round(px, 3) if px else "", round(day_pct, 2) if px else "",
+                    pos_state, signal, st.get("nav", 1.0)])
+
+
 # ── 主流程 ────────────────────────────────────────────────────────
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -202,8 +218,13 @@ def main() -> int:
     pos = int(st.get("pos") or 0)
     px, prev_px = target_price()
     day_pct = (px / prev_px - 1) * 100 if px and prev_px else 0.0
-    print("%s %s frac=%.2f (前值 %.2f) pos=%d want=%d 589020=%.3f" % (
-        "[N12-15m]", now.strftime("%m-%d %H:%M"), frac, prev_frac if prev_frac is not None else -1, pos, want, px), flush=True)
+    print("%s %s frac=%.2f (前值 %.2f) pos=%d want=%d 589020=%.3f 簇分 %.2f" % (
+        "[N12-15m]", now.strftime("%m-%d %H:%M"), frac, prev_frac if prev_frac is not None else -1, pos, want, px,
+        ana.get("score") or 0), flush=True)
+
+    sig_tag = "" if want == pos else ("买入" if want == 1 else "卖出")
+    if not args.dry_run:
+        record_decision(st, frac, ana, px, day_pct, now, want, sig_tag)
 
     st["last_frac"] = frac
     st["last_bar"] = str(last_bar)
