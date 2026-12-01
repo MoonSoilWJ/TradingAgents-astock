@@ -197,7 +197,7 @@ def _sina_fallback(out_pkl: Path, as_of: pd.Timestamp, min_ratio: float = 0.05,
             [sys.executable, str(_HERE / "mb_daily_tencent_backfill.py"),
              "--as-of", base.strftime("%Y-%m-%d"), "--source", "sina",
              "--sleep", "0.3", "--recent", "40", "--out", str(out_pkl)],
-            timeout=3600)
+            timeout=14400)
         still = int((pd.read_pickle(out_pkl).groupby("code")["date"].max() < base).sum())
         print(f"[兜底] 退出码 {r.returncode} | 复检: 仍落后 {still}/{len(last)} 只")
         if still > min_ratio * len(last):
