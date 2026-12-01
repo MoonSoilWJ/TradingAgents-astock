@@ -1056,6 +1056,115 @@ def build_588000_strategy() -> dict[str, Any] | None:
     }
 
 
+# ─── 科创半导体设备ETF 15分钟N12簇值(589020) ─────────────────────────────────
+# 回测: 聚宽 2025-09-05~2026-11-21 (MODE=15m, T+1 由聚宽强制), 日志解析到 rotation/n12_15m_589020_jq_backtest.json
+# 实盘: scripts/watch_15m_n12.py 每 15 分钟判定, 买卖信号推送钉钉, 只推送不自动下单
+N12_15M_JL = ROTATION_DIR / "n12_15m_589020_journal.jsonl"
+N12_15M_STATE = ROTATION_DIR / "n12_15m_589020_state.json"
+N12_15M_JQ = ROTATION_DIR / "n12_15m_589020_jq_backtest.json"
+N12_15M_START = "2026-11-27"
+N12_15M_TARGET = "589020"
+N12_15M_NAME = "科创半导体设备ETF鹏华"
+
+
+def build_n12_15m_strategy() -> dict[str, Any] | None:
+    """15 分钟 N12 簇值门控交易 589020: 信号bar收盘判定, T+1, 信号推送."""
+    if not N12_15M_JQ.exists():
+        print(f"  ! 警告: 未找到 {N12_15M_JQ}，跳过 15 分钟簇值策略 (先跑 joinquant_kc50_n12_tf_gate.py 并解析日志)")
+        return None
+    try:
+        jq = json.loads(N12_15M_JQ.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return None
+    jr = jq.get("jqReported", {})
+    comp = jq.get("computed", {})
+
+    # ── 回测侧(聚宽) ──
+    bt_trades = []
+    for t in jq.get("trades", []):
+        bt_trades.append({
+            "code": N12_15M_TARGET, "name": N12_15M_NAME,
+            "signalDate": str(t.get("buyTs") or "")[:10],
+            "buyDate": t.get("buyTs"), "buyPrice": t.get("buyPrice"),
+            "sellDate": t.get("sellTs"), "sellPrice": t.get("sellPrice"),
+            "returnPct": t.get("returnPct"), "status": "closed",
+        })
+    bt_trades.sort(key=lambda t: str(t.get("sellDate") or ""), reverse=True)
+    bt = {
+        "annualReturn": float(jr.get("annualReturn") or comp.get("annualReturn") or 0),
+        "maxDrawdown": abs(float(jr.get("maxDrawdown") or comp.get("maxDrawdown") or 0)),
+        "sharpeRatio": 0.0,
+        "winRate": float(comp.get("winRate") or 0),
+        "totalReturn": float(jr.get("totalReturn") or comp.get("totalReturn") or 0),
+        "tradeCount": int(comp.get("roundTrips") or len(bt_trades)),
+        "backtestDays": int(comp.get("calendarDays") or len(jq.get("curve", []))),
+        "startDate": jq.get("startDate", ""),
+        "endDate": jq.get("endDate", ""),
+    }
+
+    # ── 实盘侧(信号台账): 每笔买卖事件 → open/closed trades + 净值曲线(空仓/持仓期平线, 卖出跳变) ──
+    events = _read_any_jsonl(N12_15M_JL) if N12_15M_JL.exists() else []
+    live_nav, live_trades = [], []
+    open_ev = None
+    for ev in events:
+        ts = str(ev.get("ts") or "")
+        if not ts:
+            continue
+        nav_val = float(ev.get("nav") or 1.0)
+        if ev.get("action") == "buy":
+            open_ev = ev
+        elif ev.get("action") == "sell" and open_ev:
+            ret = (float(ev.get("price") or 0) / float(open_ev.get("price") or 1) - 1) * 100 \
+                if ev.get("price") and open_ev.get("price") else 0.0
+            live_trades.append({
+                "code": N12_15M_TARGET, "name": N12_15M_NAME,
+                "signalDate": str(open_ev.get("ts") or "")[:10],
+                "buyDate": open_ev.get("ts"), "buyPrice": open_ev.get("price"),
+                "sellDate": ts, "sellPrice": ev.get("price"),
+                "returnPct": round(ret, 2), "status": "closed",
+            })
+            open_ev = None
+        live_nav.append([int(datetime.strptime(ts, "%Y-%m-%d %H:%M").timestamp() * 1000),
+                         round((nav_val - 1) * 100, 2)])
+    if open_ev:  # 持仓中 → 顶部加一笔 open 交易
+        live_trades.append({
+            "code": N12_15M_TARGET, "name": N12_15M_NAME,
+            "signalDate": str(open_ev.get("ts") or "")[:10],
+            "buyDate": open_ev.get("ts"), "buyPrice": open_ev.get("price"),
+            "sellDate": "", "sellPrice": None, "returnPct": None, "status": "open",
+        })
+    live_trades.sort(key=lambda t: (t.get("status") == "open", str(t.get("sellDate") or t.get("buyDate") or "")), reverse=True)
+    nav_total = (float(live_nav[-1][1]) if live_nav else 0.0)
+    live = {
+        "dailyReturn": 0.0, "lastDayReturn": 0.0,
+        "totalReturn": round(nav_total, 2),
+        "runningDays": max(0, (date.today() - date.fromisoformat(N12_15M_START)).days),
+        "startDate": N12_15M_START,
+    }
+
+    return {
+        "id": "kc50_15m_n12",
+        "name": "科创半导体设备ETF 15分钟N12簇值",
+        "type": "日内趋势",
+        "status": "running",
+        "description": (
+            "在 588000(科创50ETF) 的【15 分钟 K 线】上直接计算 N12 TRIX 簇: 6 组参数 "
+            "[(10,9),(10,12),(12,9),(12,12),(14,9),(14,12)] 各自投票, 6 票全满(簇值=1) → 持有 "
+            "589020(科创半导体设备ETF鹏华), 簇值跌破 1 → 卖出. 每根 15 分钟 bar 收盘后 1 分钟判定一次 "
+            "(09:46/10:01/.../14:46), 买卖信号推送钉钉, 只推送不自动下单; 股票型 ETF T+1, 当日买入不可当日卖出. "
+            "依据: 聚宽回测 2025-09-05~2026-11-21 共 14.5 个月 +77.9%/最大回撤 -21.9%/132 个回合 "
+            "(同期买入持有 +96.1%/回撤 -58.5%; 日线簇值门控 +74.1%/回撤 -41.1%) — 收益与日线门控打平, 回撤减半."
+        ),
+        "tags": ["ETF", "15分钟", "TRIX", "N12", "589020", "科创", "信号推送", "T+1"],
+        "backtest": bt,
+        "live": live,
+        "navCurve": live_nav,
+        "backtestCurve": jq.get("curve", []),
+        "trades": live_trades,
+        "backtestTrades": bt_trades,
+    }
+
+
 # ─── 游资半路板(AI 六维决断) ─────────────────────────────────────────────────
 
 YOUZI_BT = Path.home() / ".tradingagents" / "youzi" / "ai_backtest.jsonl"
@@ -1400,7 +1509,7 @@ def main() -> int:
 
     print("\n构造策略数据...")
     strategies = [build_live_strategy(), build_shadow_strategy(), build_r3_strategy(),
-                  build_588000_strategy(), build_youzi_strategy()]
+                  build_588000_strategy(), build_n12_15m_strategy(), build_youzi_strategy()]
     strategies = [s for s in strategies if s]
 
     out_path = args.out or _default_out_path()
