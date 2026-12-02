@@ -63,6 +63,24 @@ def _is_decision_time(now: datetime) -> bool:
     return False
 
 
+def _last_decision(now: datetime, loose: bool = False):
+    """最近一个判定时点(≤now, 判定分钟=bar收盘+1分)。默认: 距今超过 4 分钟视为错过(返回 None)。
+
+    背景: cron 链条前段的 gate 偶发拖慢(在线预取)会顶过判定时点, 此时用本该判定的时刻
+    补跑判定(数据截断到该时刻, 与回测同口径), 避免 15 分钟网格出现空洞。"""
+    t = now.replace(second=0, microsecond=0) - timedelta(minutes=1)
+    for _ in range(80):
+        m = t.hour * 60 + t.minute
+        if 570 <= m <= 900 and (m - 570) % 15 == 1:
+            break
+        t -= timedelta(minutes=1)
+    else:
+        return None
+    if not loose and (now - t) > timedelta(minutes=4):
+        return None
+    return t
+
+
 def _sina_15m() -> pd.Series:
     df = ak.stock_zh_a_minute(symbol="sh" + SIGNAL, period="15", adjust="qfq")
     s = pd.Series(df["close"].astype(float).to_numpy(), index=pd.to_datetime(df["day"]))
@@ -203,13 +221,14 @@ def main() -> int:
         print("测试推送: %s" % ("成功" if ok else "失败/未配置"))
         return 0
 
-    if not args.force and not _is_decision_time(now):
-        return 0                                     # 非判定时点, 静默退出
+    dm = _last_decision(now, loose=args.force)
+    if dm is None:
+        return 0                                     # 距上一判定时点超过 4 分钟, 等下一个判定点
 
     st = load_state()
-    frac, last_bar, closes, err = fetch_frac(now)
+    frac, last_bar, closes, err = fetch_frac(dm)
     if frac is None:
-        print("[N12-15m] %s 取数失败: %s" % (now.strftime("%H:%M"), err), flush=True)
+        print("[N12-15m] %s(判定 %s) 取数失败: %s" % (now.strftime("%H:%M"), dm.strftime("%H:%M"), err), flush=True)
         return 3
     ana = _analysis(closes)
     prev_frac = st.get("last_frac")
@@ -218,13 +237,14 @@ def main() -> int:
     pos = int(st.get("pos") or 0)
     px, prev_px = target_price()
     day_pct = (px / prev_px - 1) * 100 if px and prev_px else 0.0
-    print("%s %s frac=%.2f (前值 %.2f) pos=%d want=%d 589020=%.3f 簇分 %.2f" % (
-        "[N12-15m]", now.strftime("%m-%d %H:%M"), frac, prev_frac if prev_frac is not None else -1, pos, want, px,
-        ana.get("score") or 0), flush=True)
+    delayed = "" if (now - dm) <= timedelta(minutes=1) else " (补跑, 推送 %s)" % now.strftime("%H:%M")
+    print("%s %s frac=%.2f (前值 %.2f) pos=%d want=%d 589020=%.3f 簇分 %.2f%s" % (
+        "[N12-15m]", dm.strftime("%m-%d %H:%M"), frac, prev_frac if prev_frac is not None else -1, pos, want, px,
+        ana.get("score") or 0, delayed), flush=True)
 
     sig_tag = "" if want == pos else ("买入" if want == 1 else "卖出")
     if not args.dry_run:
-        record_decision(st, frac, ana, px, day_pct, now, want, sig_tag)
+        record_decision(st, frac, ana, px, day_pct, dm, want, sig_tag)
 
     st["last_frac"] = frac
     st["last_bar"] = str(last_bar)
@@ -236,9 +256,9 @@ def main() -> int:
 
     act = "buy" if want == 1 else "sell"
     if act == "buy":
-        buy_px, buy_ts = px, now.strftime("%Y-%m-%d %H:%M")
-        title = "轮动 | 15分钟N12 买入信号 · %s(%s)" % (TARGET_NAME, TARGET)
-        lines = ["- 时间: %s" % now.strftime("%Y-%m-%d %H:%M"),
+        buy_px, buy_ts = px, dm.strftime("%Y-%m-%d %H:%M")
+        title = "轮动 | 15分钟N12 买入信号 · %s(%s)%s" % (TARGET_NAME, TARGET, delayed)
+        lines = ["- 时间: %s" % dm.strftime("%Y-%m-%d %H:%M"),
                  "- 15分钟簇值: %.2f → %.2f (6/6 看多)" % (prev_frac if prev_frac is not None else -1, frac),
                  "- 现价: %.3f (今日 %+.2f%%)" % (px, day_pct) if px else "- 现价获取失败",
                  "- 规则: 簇值跌破 1 推卖出; **T+1: 当日买入不可当日卖出**",
@@ -248,8 +268,8 @@ def main() -> int:
     else:
         buy_px = float(st.get("buy_price") or 0)
         buy_ts = str(st.get("buy_ts") or "")
-        title = "轮动 | 15分钟N12 卖出信号 · %s(%s)" % (TARGET_NAME, TARGET)
-        lines = ["- 时间: %s" % now.strftime("%Y-%m-%d %H:%M"),
+        title = "轮动 | 15分钟N12 卖出信号 · %s(%s)%s" % (TARGET_NAME, TARGET, delayed)
+        lines = ["- 时间: %s" % dm.strftime("%Y-%m-%d %H:%M"),
                  "- 15分钟簇值: %.2f → %.2f (跌破满票)" % (prev_frac if prev_frac is not None else -1, frac),
                  "- 现价: %.3f (今日 %+.2f%%)" % (px, day_pct) if px else "- 现价获取失败",
                  "- 本笔: %s 买入 %.3f → 浮动 %+.2f%%" % (buy_ts, buy_px, (px / buy_px - 1) * 100) if buy_px else "",
@@ -261,7 +281,7 @@ def main() -> int:
         # 台账: 买事件记基准, 卖事件更新净值; 附六票分析
         if act == "sell" and buy_px:
             st["nav"] = round(float(st.get("nav") or 1.0) * (px * (1 - COST)) / (buy_px * (1 + COST)), 6)
-        ev = {"ts": now.strftime("%Y-%m-%d %H:%M"), "action": act, "price": px or None,
+        ev = {"ts": dm.strftime("%Y-%m-%d %H:%M"), "action": act, "price": px or None,
               "frac": frac, "prev_frac": prev_frac, "nav": st.get("nav", 1.0), "analysis": ana}
         if act == "buy":
             ev["buy_ts"], ev["buy_price"] = buy_ts, px

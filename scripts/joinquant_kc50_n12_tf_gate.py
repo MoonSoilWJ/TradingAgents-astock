@@ -29,7 +29,9 @@ SIGNAL_SEC = '588000.XSHG'            # 信号: 科创50ETF
 TARGET_SEC = '589020.XSHG'            # 交易: 科创半导体设备ETF鹏华(2025-09-04 上市)
 MODE = '15m'                          # '15m' | 'daily_gate' | 'daily'
 SIGNAL_TF = '15m'                     # 分钟级模式用的 K 线周期: '5m'/'15m'/'30m'/'60m'/'120m'
-RULE = 'full'                         # 'full'=簇值==1 才持有(与本地一致); 'pos'=簇值>0.5
+RULE = 'any'                          # 'full'=簇值==1 才持有(与本地一致); 'pos'=簇值>0.5; 'any'=簇值>0 即持有(2026-12-02 测试)
+SELL_LEVEL = None                     # 卖出阈值: 持仓时簇值 < 该值才卖。None=与买入阈值相同(现行);
+                                      # 本地网格扫描最优为 0.667~0.833(滞后卖出, 2026-12-02), 聚宽长窗验证后再定
 WARMUP_BARS = 120                     # 信号 K 线预热根数(120 根 15m ≈ 7.5 个交易日)
 DAILY_WARMUP = 150                    # 日线簇值预热(根)
 POSITION_PCT = 1.0                    # 每次买入占用总资产比例(1.0 = 全仓)
@@ -99,7 +101,19 @@ def _frac(closes):
 def _on(frac):
     if np.isnan(frac):
         return False
-    return frac >= 1 - 1e-9 if RULE == 'full' else frac > 0.5 + 1e-9
+    if RULE == 'full':
+        return frac >= 1 - 1e-9
+    if RULE == 'any':                     # 簇值>0(至少 1 票看多)即持有, ==0 才卖
+        return frac > 1e-9
+    return frac > 0.5 + 1e-9              # 'pos'
+
+
+def _entry_level():
+    if RULE == 'full':
+        return 1 - 1e-9
+    if RULE == 'any':
+        return 1e-9
+    return 0.5 + 1e-9
 
 
 def _closes(sec, count, unit):
@@ -143,7 +157,12 @@ def handle_data(context, data):
     if MODE == 'daily_gate':
         dc = _closes(SIGNAL_SEC, DAILY_WARMUP + 60, '1d')     # 不含当日 → 即"昨收簇值"
         allow = _on(_frac_daily(dc))
-    want = 1 if (allow and _on(frac_tf)) else 0
+    if g.state == 1:
+        # 持仓中: 滞后卖出——门控关闭或簇值跌破 SELL_LEVEL 才离场(None=与买入阈值相同)
+        sl = (_entry_level() if SELL_LEVEL is None else SELL_LEVEL)
+        want = 1 if (allow and not np.isnan(frac_tf) and frac_tf >= sl) else 0
+    else:
+        want = 1 if (allow and _on(frac_tf)) else 0
     _trade(context, want, '15m簇值 %.2f%s' % (frac_tf, '' if np.isnan(frac_tf) else
            ('' if allow else ' [日线门控关]')))
 

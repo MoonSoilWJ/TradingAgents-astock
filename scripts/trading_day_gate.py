@@ -46,6 +46,8 @@ def _load_cache(year: int):
 def _fetch_year(year: int):
     """在线拉某年交易日集合(含全年, 含未来休市日)。失败返回 None。"""
     try:
+        import socket
+        socket.setdefaulttimeout(15)          # 防止新浪慢响应把 gate 拖过判定时点
         import akshare as ak
         df = ak.tool_trade_date_hist_sina()
         days = sorted(d.strftime("%Y-%m-%d") for d in df["trade_date"]
@@ -67,11 +69,35 @@ def _save_cache(year: int, days) -> None:
 
 
 def _prefetch_next_year(today: dt.date) -> None:
-    """Q4 预取下一年缓存, 防止跨年真空。幂等, 已有则跳过。"""
-    if today.month >= 11 and _load_cache(today.year + 1) is None:
-        days = _fetch_year(today.year + 1)
-        if days:
-            _save_cache(today.year + 1, days)
+    """Q4 预取下一年缓存, 防止跨年真空。幂等: 已有缓存, 或近 7 天试过且新浪尚无该年数据(负缓存), 则跳过。
+
+    2026-12 教训: 12 月每次运行都会尝试拉 2027(新浪必然无数据且可能响应极慢),
+    把 gate 拖过判定时点 → 15 分钟簇值信号漏判定。负缓存 7 天后才会重试。
+    """
+    if today.month < 11:
+        return
+    nxt = today.year + 1
+    if _load_cache(nxt) is not None:
+        return
+    neg = CACHE_DIR / ("trading_days_%d.empty" % nxt)
+    if neg.exists():
+        try:
+            tried = dt.date.fromisoformat(json.loads(neg.read_text(encoding="utf-8"))["tried"])
+            if (dt.date.today() - tried).days < 7:
+                return
+        except Exception:
+            pass
+    days = _fetch_year(nxt)
+    if days:
+        _save_cache(nxt, days)
+        _log("%s 预取 %d 年日历成功(%d 天)" % (dt.date.today().isoformat(), nxt, len(days)))
+    else:
+        try:
+            neg.write_text(json.dumps({"tried": dt.date.today().isoformat()},
+                                      ensure_ascii=False), encoding="utf-8")
+            _log("%s 预取 %d 年无数据, 负缓存 7 天" % (dt.date.today().isoformat(), nxt))
+        except Exception:
+            pass
 
 
 def _log(line: str) -> None:
