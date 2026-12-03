@@ -191,8 +191,15 @@ def notify(title: str, text: str, dry: bool) -> bool:
 # ── 判定记录(CSV, 电脑上直接看) ───────────────────────────────────
 def record_decision(st: dict, frac: float, ana: dict, px: float, day_pct: float,
                     now: datetime, pos_state: int, signal: str) -> None:
-    """每个判定时点追加一行: 时间,簇值,簇分,589020价格,当日涨跌%,持仓,信号,净值。"""
+    """每个判定时点追加一行: 时间,簇值,簇分,589020价格,当日涨跌%,持仓,信号,净值。同一时点只记一次。"""
     new = not DEC_CSV.exists()
+    if not new:
+        try:
+            last_ts = DEC_CSV.read_text(encoding="utf-8-sig").strip().splitlines()[-1].split(",")[0]
+            if last_ts == now.strftime("%Y-%m-%d %H:%M"):
+                return
+        except Exception:  # noqa: BLE001
+            pass
     with DEC_CSV.open("a", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)
         if new:
@@ -226,6 +233,8 @@ def main() -> int:
         return 0                                     # 距上一判定时点超过 4 分钟, 等下一个判定点
 
     st = load_state()
+    if st.get("last_dm") == dm.strftime("%Y-%m-%d %H:%M") and not args.force:
+        return 0                                     # 该判定点已处理过(补跑窗口内防重复)
     frac, last_bar, closes, err = fetch_frac(dm)
     if frac is None:
         print("[N12-15m] %s(判定 %s) 取数失败: %s" % (now.strftime("%H:%M"), dm.strftime("%H:%M"), err), flush=True)
@@ -248,6 +257,7 @@ def main() -> int:
 
     st["last_frac"] = frac
     st["last_bar"] = str(last_bar)
+    st["last_dm"] = dm.strftime("%Y-%m-%d %H:%M")
 
     if want == pos:
         if not args.dry_run:

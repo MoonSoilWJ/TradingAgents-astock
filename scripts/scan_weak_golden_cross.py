@@ -167,17 +167,37 @@ def cmd_scan(panel: pd.DataFrame, day: str, mode: str = "weak") -> int:
 
 
 def notify_band(band: pd.DataFrame, label: str) -> None:
-    """有候选时推送钉钉（无候选静默）。"""
-    lines = ["### N12 %s 候选（%d 只）" % (label, len(band)), ""]
+    """有候选时推送钉钉（无候选静默）。分组: 合格候选(回测口径: 簇值<1 且 ret20<10 且 bias20<5) / 观察名单(其余)。"""
+    ok_rows, watch = [], []
     for _, r in band.sort_values("score", ascending=False).iterrows():
-        lines.append("- **%s(%s)** 簇分 %.3f 簇值 %.2f | 现价 %.2f (%+.2f%%) | ret20 %+.1f%% bias20 %+.1f%%" % (
-            r.get("name") or "", r["code"], r["score"], r["frac"],
-            r["px"], r["pct"], r["ret20"], r["bias20"]))
+        if r["frac"] >= 1.0 - 1e-9:
+            why = "当日已满票(非回测入场口径)"
+        elif r["ret20"] >= RET20_MAX:
+            why = "ret20 %.1f%%≥%.0f%%" % (r["ret20"], RET20_MAX)
+        elif r["bias20"] >= BIAS20_MAX:
+            why = "bias20 %+.1f%%≥%.0f%%" % (r["bias20"], BIAS20_MAX)
+        else:
+            why = "合格"
+        (ok_rows if why == "合格" else watch).append((r, why))
+    lines = ["### N12 %s 推送 | 合格 %d 只 / 观察 %d 只" % (label, len(ok_rows), len(watch)), ""]
+    if ok_rows:
+        lines.append("**■ 合格候选（回测口径）**")
+        for r, _ in ok_rows:
+            lines.append("- **%s(%s)** 簇分 %.3f 簇值 %.2f | 现价 %.2f (%+.2f%%) | ret20 %+.1f%% bias20 %+.1f%%" % (
+                r.get("name") or "", r["code"], r["score"], r["frac"],
+                r["px"], r["pct"], r["ret20"], r["bias20"]))
+    if watch:
+        lines.append("")
+        lines.append("**□ 观察名单（不构成操作建议）**")
+        for r, why in watch:
+            lines.append("- %s(%s) 簇分 %.3f 簇值 %.2f | 现价 %.2f (%+.2f%%) | 排除原因: %s" % (
+                r.get("name") or "", r["code"], r["score"], r["frac"],
+                r["px"], r["pct"], why))
     lines.append("")
     lines.append("时间: %s" % pd.Timestamp.now().strftime("%Y-%m-%d %H:%M"))
     try:
         from tradingagents.notify.dingtalk import send_markdown
-        ok = send_markdown("N12 %s候选" % label, "\n".join(lines))
+        ok = send_markdown("N12 %s推送" % label, "\n".join(lines))
         print("钉钉推送:", "成功" if ok else "失败")
     except Exception as e:  # noqa: BLE001
         print("钉钉推送异常:", e)

@@ -32,6 +32,10 @@ SIGNAL_TF = '15m'                     # 分钟级模式用的 K 线周期: '5m'/
 RULE = 'any'                          # 'full'=簇值==1 才持有(与本地一致); 'pos'=簇值>0.5; 'any'=簇值>0 即持有(2026-12-02 测试)
 SELL_LEVEL = None                     # 卖出阈值: 持仓时簇值 < 该值才卖。None=与买入阈值相同(现行);
                                       # 本地网格扫描最优为 0.667~0.833(滞后卖出, 2026-12-02), 聚宽长窗验证后再定
+# RULE 追加两个"自适应"变体(2026-12-03 本地筛查后被列入待验证):
+#   'vol_hys' = 高波动期严格(跌破1卖), 低波动期宽容(簇值 <0.833 才卖)
+#   'regime'  = 慢涨 regime(日线 20 日收益>0 且波动<历史中位) 用 >0 口径, 其余用 =1 口径
+VOL_HYS_LEVEL = 0.8333                # 'vol_hys' 低波动期的卖出线(簇值低于 5/6 即 4/6 才卖)
 WARMUP_BARS = 120                     # 信号 K 线预热根数(120 根 15m ≈ 7.5 个交易日)
 DAILY_WARMUP = 150                    # 日线簇值预热(根)
 POSITION_PCT = 1.0                    # 每次买入占用总资产比例(1.0 = 全仓)
@@ -116,6 +120,18 @@ def _entry_level():
     return 0.5 + 1e-9
 
 
+def _daily_regime():
+    """588000 日线(不含当日)的 (20日收益, 当前20日波动年化, 波动历史中位)。用于 regime/vol_hys 变体。"""
+    c = _closes(SIGNAL_SEC, DAILY_WARMUP + 80, '1d')
+    if c is None or len(c) < 60:
+        return None, None, None
+    s = pd.Series(np.asarray(c, dtype=float))
+    vol = s.pct_change().rolling(20).std() * np.sqrt(244)
+    med = vol.expanding(min_periods=40).median()
+    tr20 = float(s.iloc[-1] / s.iloc[-21] - 1) if len(s) > 21 else 0.0
+    return tr20, float(vol.iloc[-1]), float(med.iloc[-1])
+
+
 def _closes(sec, count, unit):
     if unit == '120m':                 # 聚宽 120m 支持不稳, 用 60m 两根合一(11:30 / 15:00 收盘), 与本地一致
         df = attribute_history(sec, count * 2 + 10, unit='60m', fields=['close'],
@@ -157,7 +173,23 @@ def handle_data(context, data):
     if MODE == 'daily_gate':
         dc = _closes(SIGNAL_SEC, DAILY_WARMUP + 60, '1d')     # 不含当日 → 即"昨收簇值"
         allow = _on(_frac_daily(dc))
-    if g.state == 1:
+    if RULE == 'regime':
+        tr20, v_now, v_med = _daily_regime()
+        slow = bool(tr20 is not None and tr20 > 0 and v_now == v_now and v_med == v_med and v_now < v_med)
+        thr = 1e-9 if slow else 1 - 1e-9        # 慢涨: >0 即持有; 其余: 满票才持有
+        want = 1 if (allow and not np.isnan(frac_tf) and frac_tf >= thr) else 0
+    elif RULE == 'regime2':
+        # 只看趋势方向(20 日收益>0), 不加低波动条件: >0 的超额更可能来自高波动强趋势段(如 2026-05 主升)
+        tr20, _v, _vm = _daily_regime()
+        up = bool(tr20 is not None and tr20 > 0)
+        thr = 1e-9 if up else 1 - 1e-9
+        want = 1 if (allow and not np.isnan(frac_tf) and frac_tf >= thr) else 0
+    elif RULE == 'vol_hys' and g.state == 1:
+        tr20, v_now, v_med = _daily_regime()
+        high_vol = bool(v_now == v_now and v_med == v_med and v_now > v_med)
+        sl = (1 - 1e-9) if high_vol else VOL_HYS_LEVEL   # 高波动严格 / 低波动宽容(丢两票才卖)
+        want = 1 if (allow and not np.isnan(frac_tf) and frac_tf >= sl) else 0
+    elif g.state == 1:
         # 持仓中: 滞后卖出——门控关闭或簇值跌破 SELL_LEVEL 才离场(None=与买入阈值相同)
         sl = (_entry_level() if SELL_LEVEL is None else SELL_LEVEL)
         want = 1 if (allow and not np.isnan(frac_tf) and frac_tf >= sl) else 0
